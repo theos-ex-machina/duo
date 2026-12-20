@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.dragmon" path="/org/gnome/shell/extensions/dragmon/">
+    <key name="zone-edge" type="s">
+      <choices>
+        <choice value="right"/>
+        <choice value="left"/>
+        <choice value="top"/>
+        <choice value="bottom"/>
+      </choices>
+      <default>'right'</default>
+      <summary>Drop zone edge</summary>
+      <description>Edge of the current monitor where drop zones appear while dragging a window.</description>
+    </key>
+    <key name="show-extra-actions" type="b">
+      <default>true</default>
+      <summary>Show extra drop actions</summary>
+      <description>Also show maximize-on-target and swap-windows zones while dragging.</description>
+    </key>
+  </schema>
+</schemalist>

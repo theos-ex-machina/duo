@@ -1,0 +1,7 @@
+{
+  "uuid": "dragmon@theo",
+  "name": "Drag Monitor Switch",
+  "description": "While dragging a window on a multi-monitor setup, show drop zones that send the window to another display. Double-tap the desktop to open Obsidian when both displays are on.",
+  "shell-version": ["51"],
+  "settings-schema": "org.gnome.shell.extensions.dragmon"
+}

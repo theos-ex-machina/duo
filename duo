@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# duo-lite: Zenbook Duo UX8406MA (1080p) on GNOME/Mutter.
+# Keyboard docked   -> top screen only, bottom touch inhibited.
+# Keyboard undocked -> both screens, bottom touch enabled.
+# Touch/pen are mapped to their own panels either way.
+# Deps: gnome-monitor-config, inotify-tools, dconf, gdbus.
+# Needs passwordless sudo for `tee` (writes sysfs `inhibited`).
+set -u
+
+TOP=eDP-1
+BOT=eDP-2
+MODE="1920x1200@60.003"
+SCALE=1.25
+Y_OFF=960   # 1200 / SCALE
+
+KBD_ID="0b05:1b2c"   # detachable keyboard (USB)
+TOP_ID="04f3:4259"   # top touch/pen panel (ELAN9008)
+BOT_ID="04f3:42ec"   # bottom touch/pen panel (ELAN9009)
+
+kbd_attached() {
+  local d
+  for d in /sys/bus/usb/devices/*; do
+    [ -r "$d/idVendor" ] && [ -r "$d/idProduct" ] || continue
+    [ "$(<"$d/idVendor"):$(<"$d/idProduct")" = "$KBD_ID" ] && return 0
+  done
+  return 1
+}
+
+external_connected() {
+  gnome-monitor-config list | grep display-name | grep -qv 'Built-in display'
+}
+
+bottom_on() {
+  gnome-monitor-config list | grep -q "Monitor \[ $BOT \] ON"
+}
+
+set_layout() {
+  case "$1" in
+    top)
+      gnome-monitor-config set \
+        -LpM $TOP -m $MODE -s $SCALE -x 0 -y 0 ;;
+    both)
+      gnome-monitor-config set \
+        -LpM $TOP -m $MODE -s $SCALE -x 0 -y 0 \
+        -LM  $BOT -m $MODE -s $SCALE -x 0 -y $Y_OFF ;;
+  esac
+}
+
+# Reads vendor/product/serial from Mutter so no panel IDs are hardcoded.
+# Prints: 'VENDOR', 'PRODUCT', 'SERIAL', 'CONNECTOR'
+monitor_spec() {
+  gdbus call --session \
+    --dest org.gnome.Mutter.DisplayConfig \
+    --object-path /org/gnome/Mutter/DisplayConfig \
+    --method org.gnome.Mutter.DisplayConfig.GetCurrentState |
+    sed -nE "s/.*\('$1', ('[^']*'), ('[^']*'), ('[^']*')\).*/\1, \2, \3, '$1'/p" |
+    head -n1
+}
+
+map_one() { # connector usb-id
+  local spec t
+  spec="$(monitor_spec "$1")"
+  [ -n "$spec" ] || { echo "no monitor spec for $1" >&2; return 1; }
+  for t in tablets touchscreens; do
+    dconf write "/org/gnome/desktop/peripherals/$t/$2/output" "[$spec]"
+  done
+}
+
+map_inputs() {
+  map_one $TOP $TOP_ID
+  map_one $BOT $BOT_ID
+}
+
+bottom_touch() { # 1 = inhibit, 0 = allow
+  local n
+  for n in /sys/class/input/input[0-9]*; do
+    grep -qi "$BOT_ID" "$n/name" 2>/dev/null || continue
+    [ -e "$n/inhibited" ] || continue
+    if [ -w "$n/inhibited" ]; then
+      echo "$1" > "$n/inhibited"
+    else
+      echo "$1" | sudo -n tee "$n/inhibited" >/dev/null
+    fi
+  done
+}
+
+apply() {
+  external_connected && return 0
+  if kbd_attached; then
+    set_layout top;  bottom_touch 1
+  else
+    set_layout both; bottom_touch 0
+  fi
+  map_inputs
+}
+
+watch() {
+  local want have
+
+  # Re-apply after resume from suspend (Mutter re-enables eDP-2).
+  gdbus monitor --system --dest org.freedesktop.login1 \
+    --object-path /org/freedesktop/login1 |
+    while read -r line; do
+      case "$line" in
+        *PrepareForSleep*false*) sleep 2; apply ;;
+      esac
+    done &
+  trap 'kill 0' EXIT
+
+  while :; do
+    if kbd_attached; then want=top; else want=both; fi
+    if bottom_on; then have=both; else have=top; fi
+    [ "$want" != "$have" ] && apply
+    # USB node churn is noisy; wait, then re-evaluate actual state.
+    inotifywait -qq -t 5 -e create,delete,attrib /dev/bus/usb/*/ 2>/dev/null
+    sleep 0.5
+  done
+}
+
+case "${1:-}" in
+  watch)  watch ;;
+  apply)  apply ;;
+  top)    set_layout top;  bottom_touch 1; map_inputs ;;
+  both)   set_layout both; bottom_touch 0; map_inputs ;;
+  toggle) if bottom_on; then "$0" top; else "$0" both; fi ;;
+  map)    map_inputs ;;
+  status) if bottom_on; then echo both; else echo top; fi
+          kbd_attached && echo "keyboard: attached" || echo "keyboard: detached" ;;
+  *) echo "usage: duo-lite <watch|apply|top|both|toggle|map|status>" >&2; exit 1 ;;
+esac
