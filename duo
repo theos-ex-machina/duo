@@ -245,7 +245,7 @@ watch_orientation() {
 }
 
 watch() {
-  local want have
+  local want have last_want
 
   # Re-apply after resume from suspend (Mutter re-enables eDP-2).
   gdbus monitor --system --dest org.freedesktop.login1 \
@@ -259,13 +259,17 @@ watch() {
   trap 'kill 0' EXIT
 
   apply
+  if kbd_attached; then last_want=top; else last_want=both; fi
 
   while :; do
     if kbd_attached; then want=top; else want=both; fi
-    if bottom_on; then have=both; else have=top; fi
-    [ "$want" != "$have" ] && apply
-    # USB node churn is noisy; wait, then re-evaluate actual state.
-    inotifywait -qq -t 5 -e create,delete,attrib /dev/bus/usb/*/ 2>/dev/null
+    if [ "$want" != "$last_want" ]; then
+      last_want="$want"
+      if bottom_on; then have=both; else have=top; fi
+      [ "$want" != "$have" ] && apply
+    fi
+    # Wait on USB node create/delete rather than polling every few seconds.
+    inotifywait -qq -t 60 -e create,delete /dev/bus/usb/*/ 2>/dev/null
     sleep 0.5
   done
 }
