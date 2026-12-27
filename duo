@@ -3,19 +3,22 @@
 # Keyboard docked   -> top screen only, bottom touch inhibited.
 # Keyboard undocked -> both screens, bottom touch enabled.
 # Touch/pen are mapped to their own panels either way.
-# Deps: gnome-monitor-config, inotify-tools, dconf, gdbus.
-# Needs passwordless sudo for `tee` (writes sysfs `inhibited`).
+# Accelerometer orientation rotates the active panel(s). Dual-screen
+# portrait layouts go side by side, matching the physical hinge.
+# Deps: gnome-monitor-config, gdctl, inotify-tools, dconf, gdbus, iio-sensor-proxy.
 set -u
 
 TOP=eDP-1
 BOT=eDP-2
 MODE="1920x1200@60.003"
 SCALE=1.25
-Y_OFF=960   # 1200 / SCALE
+Y_OFF=960   # 1200 / SCALE; also the portrait logical width
 
 KBD_ID="0b05:1b2c"   # detachable keyboard (USB)
 TOP_ID="04f3:4259"   # top touch/pen panel (ELAN9008)
 BOT_ID="04f3:42ec"   # bottom touch/pen panel (ELAN9009)
+TOP_BL="intel_backlight"
+BOT_BL="card1-eDP-2-backlight"
 
 kbd_attached() {
   local d
@@ -34,15 +37,104 @@ bottom_on() {
   gnome-monitor-config list | grep -q "Monitor \[ $BOT \] ON"
 }
 
-set_layout() {
+orientation_locked() {
+  [ "$(gsettings get org.gnome.settings-daemon.peripherals.touchscreen orientation-lock 2>/dev/null)" = "true" ]
+}
+
+get_orientation() {
+  local orient
+  if orientation_locked; then
+    echo normal
+    return
+  fi
+
+  orient="$(gdbus call --system \
+    --dest net.hadess.SensorProxy \
+    --object-path /net/hadess/SensorProxy \
+    --method org.freedesktop.DBus.Properties.Get \
+    net.hadess.SensorProxy AccelerometerOrientation 2>/dev/null |
+    sed -n "s/.*<'\([^']*\)'>.*/\1/p")"
+
+  case "$orient" in
+    normal|bottom-up|left-up|right-up) echo "$orient" ;;
+    *) echo normal ;;
+  esac
+}
+
+parse_orientation_line() {
+  local line="$1" orient=""
+  case "$line" in
+    *"orientation changed:"*) orient="${line##*: }" ;;
+    *"orientation:"*)
+      orient="${line#*orientation: }"
+      orient="${orient%%,*}"
+      orient="${orient%%)*}"
+      ;;
+    *) return 1 ;;
+  esac
+  orient="${orient// /}"
+  case "$orient" in
+    normal|bottom-up|left-up|right-up) echo "$orient" ;;
+    *) return 1 ;;
+  esac
+}
+
+transform_for() {
   case "$1" in
-    top)
+    left-up)   echo left ;;
+    right-up)  echo right ;;
+    bottom-up) echo 180 ;;
+    *)         echo normal ;;
+  esac
+}
+
+set_layout() {
+  local layout="$1"
+  local orient="${2:-normal}"
+  local transform
+  transform="$(transform_for "$orient")"
+
+  # 180 needs gdctl; gnome-monitor-config only exposes normal/left/right/flip.
+  if [ "$transform" = 180 ]; then
+    case "$layout" in
+      top)
+        gdctl set \
+          --logical-monitor --primary --monitor "$TOP" --mode "$MODE" \
+          --scale "$SCALE" --transform 180 --x 0 --y 0
+        ;;
+      both)
+        gdctl set \
+          --logical-monitor --primary --monitor "$BOT" --mode "$MODE" \
+          --scale "$SCALE" --transform 180 --x 0 --y 0 \
+          --logical-monitor --monitor "$TOP" --mode "$MODE" \
+          --scale "$SCALE" --transform 180 --x 0 --y "$Y_OFF"
+        ;;
+    esac
+    return
+  fi
+
+  case "$layout:$orient" in
+    top:*)
       gnome-monitor-config set \
-        -LpM $TOP -m $MODE -s $SCALE -x 0 -y 0 ;;
-    both)
+        -LpM "$TOP" -m "$MODE" -s "$SCALE" -t "$transform" -x 0 -y 0
+      ;;
+    both:left-up)
+      # Left edge up: physical bottom panel becomes the left screen.
       gnome-monitor-config set \
-        -LpM $TOP -m $MODE -s $SCALE -x 0 -y 0 \
-        -LM  $BOT -m $MODE -s $SCALE -x 0 -y $Y_OFF ;;
+        -LpM "$BOT" -m "$MODE" -s "$SCALE" -t left -x 0 -y 0 \
+        -LM  "$TOP" -m "$MODE" -s "$SCALE" -t left -x "$Y_OFF" -y 0
+      ;;
+    both:right-up)
+      # Right edge up: physical top panel stays on the left.
+      gnome-monitor-config set \
+        -LM  "$TOP" -m "$MODE" -s "$SCALE" -t right -x 0 -y 0 \
+        -LpM "$BOT" -m "$MODE" -s "$SCALE" -t right -x "$Y_OFF" -y 0
+      ;;
+    both:*)
+      gnome-monitor-config set \
+        -LpM "$TOP" -m "$MODE" -s "$SCALE" -t normal -x 0 -y 0 \
+        -LM  "$BOT" -m "$MODE" -s "$SCALE" -t normal -x 0 -y "$Y_OFF"
+      ;;
   esac
 }
 
@@ -84,14 +176,72 @@ bottom_touch() { # 1 = inhibit, 0 = allow
   done
 }
 
+sync_backlight() {
+  local top_dir="/sys/class/backlight/$TOP_BL"
+  local bot_dir="/sys/class/backlight/$BOT_BL"
+  local top_cur top_max bot_max val session_path
+
+  [ -r "$top_dir/brightness" ] && [ -r "$top_dir/max_brightness" ] && [ -r "$bot_dir/max_brightness" ] || return 0
+  top_cur="$(<"$top_dir/brightness")"
+  top_max="$(<"$top_dir/max_brightness")"
+  bot_max="$(<"$bot_dir/max_brightness")"
+  [ "$top_max" -gt 0 ] 2>/dev/null || return 0
+
+  val=$(( (top_cur * bot_max + top_max / 2) / top_max ))
+
+  if [ -w "$bot_dir/brightness" ]; then
+    echo "$val" > "$bot_dir/brightness"
+    return
+  fi
+
+  session_path="$(gdbus call --system \
+    --dest org.freedesktop.login1 \
+    --object-path /org/freedesktop/login1/user/self \
+    --method org.freedesktop.DBus.Properties.Get \
+    org.freedesktop.login1.User Display 2>/dev/null |
+    sed -nE "s/.*objectpath '([^']+)'.*/\1/p")"
+  session_path="${session_path:-/org/freedesktop/login1/session/auto}"
+
+  gdbus call --system \
+    --dest org.freedesktop.login1 \
+    --object-path "$session_path" \
+    --method org.freedesktop.login1.Session.SetBrightness \
+    backlight "$BOT_BL" "$val" >/dev/null 2>&1 ||
+    echo "failed to sync backlight $BOT_BL to $val" >&2
+}
+
 apply() {
+  local orient
   external_connected && return 0
+  orient="$(get_orientation)"
   if kbd_attached; then
-    set_layout top;  bottom_touch 1
+    set_layout top "$orient"
+    bottom_touch 1
   else
-    set_layout both; bottom_touch 0
+    set_layout both "$orient"
+    bottom_touch 0
+    sync_backlight
   fi
   map_inputs
+}
+
+watch_orientation() {
+  local last="" orient line
+  # iio-sensor-proxy only polls while a client holds a claim. A one-shot
+  # gdbus call drops that claim as soon as the process exits, so keep
+  # monitor-sensor alive for the life of the watcher.
+  while :; do
+    while IFS= read -r line; do
+      orient="$(parse_orientation_line "$line")" || continue
+      if orientation_locked; then
+        orient=normal
+      fi
+      [ "$orient" = "$last" ] && continue
+      last="$orient"
+      apply
+    done < <(stdbuf -oL monitor-sensor --accel)
+    sleep 1
+  done
 }
 
 watch() {
@@ -105,7 +255,10 @@ watch() {
         *PrepareForSleep*false*) sleep 2; apply ;;
       esac
     done &
+  watch_orientation &
   trap 'kill 0' EXIT
+
+  apply
 
   while :; do
     if kbd_attached; then want=top; else want=both; fi
@@ -120,11 +273,12 @@ watch() {
 case "${1:-}" in
   watch)  watch ;;
   apply)  apply ;;
-  top)    set_layout top;  bottom_touch 1; map_inputs ;;
-  both)   set_layout both; bottom_touch 0; map_inputs ;;
+  top)    set_layout top "$(get_orientation)";  bottom_touch 1; map_inputs ;;
+  both)   set_layout both "$(get_orientation)"; bottom_touch 0; map_inputs; sync_backlight ;;
   toggle) if bottom_on; then "$0" top; else "$0" both; fi ;;
   map)    map_inputs ;;
   status) if bottom_on; then echo both; else echo top; fi
-          kbd_attached && echo "keyboard: attached" || echo "keyboard: detached" ;;
+          kbd_attached && echo "keyboard: attached" || echo "keyboard: detached"
+          echo "orientation: $(get_orientation)" ;;
   *) echo "usage: duo-lite <watch|apply|top|both|toggle|map|status>" >&2; exit 1 ;;
 esac

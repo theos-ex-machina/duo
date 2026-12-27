@@ -4,7 +4,9 @@ Zenbook Duo helpers: `duo` display/keyboard watcher, and the `dragmon@theo` GNOM
 
 ## duo
 
-Deps: `gnome-monitor-config`, `inotify-tools`, `dconf`, `gdbus`. User must be in `wheel`.
+Deps: `gnome-monitor-config`, `gdctl`, `inotify-tools`, `dconf`, `gdbus`, `iio-sensor-proxy`. User must be in `wheel`.
+
+The watcher also rotates the active panel(s) from the accelerometer. Dual-screen portrait layouts go side by side. GNOME orientation lock disables rotation. Check with `monitor-sensor --accel` while turning the laptop.
 
 ```sh
 mkdir -p ~/.local/bin

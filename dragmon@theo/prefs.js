@@ -15,13 +15,13 @@ export default class DragMonitorSwitchPreferences extends ExtensionPreferences {
 
         const group = new Adw.PreferencesGroup({
             title: 'Drop zones',
-            description: 'Two square buttons labeled 1 and 2 appear just below the drag point.',
+            description: 'Square buttons labeled 1 and 2 appear just below the drag point, with a both button underneath.',
         });
         page.add(group);
 
         const infoRow = new Adw.ActionRow({
             title: 'Maximize on drop',
-            subtitle: 'Dropping a window on either button moves it to that display and maximizes it.',
+            subtitle: 'Drop on 1 or 2 to maximize on that display. Drop on both to fill both screens.',
         });
         group.add(infoRow);
 

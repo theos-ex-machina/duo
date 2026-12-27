@@ -20,6 +20,11 @@
   text-align: center;
 }
 
+.dragmon-zone-span {
+  width: 278px;
+  min-width: 278px;
+}
+
 .dragmon-zone:hover {
   background-color: rgba(53, 132, 228, 0.94);
   border-color: rgba(255, 255, 255, 0.5);

@@ -17,6 +17,7 @@ const DROP_RETRY_LIMIT = 4;
 const HIT_SLOP = 8;
 const ANCHOR_GAP = 36;
 const BUTTON_SIZE = 132;
+const SPAN_WIDTH = BUTTON_SIZE * 2 + ZONE_GAP;
 const OBSIDIAN_APP_ID = 'obsidian.desktop';
 const TOUCH_TAP_SLOP = 24;
 const TOUCH_DOUBLE_TAP_DISTANCE = 64;
@@ -281,7 +282,7 @@ export default class DragMonitorSwitchExtension extends Extension {
             const action = hovered?.action ?? 'move';
             this._hideZones();
 
-            if (dragWindow && Number.isInteger(targetMonitor)) {
+            if (dragWindow && hovered) {
                 log(`[dragmon] drop action=${action} target=${targetMonitor} source=${sourceMonitor}`);
                 this._queueDropAction(dragWindow, targetMonitor, action, sourceMonitor);
             } else {
@@ -362,13 +363,22 @@ export default class DragMonitorSwitchExtension extends Extension {
             }));
         }
 
+        this._zones.push(this._createZone({
+            label: 'both',
+            monitorIndex: -1,
+            action: 'span',
+            width: SPAN_WIDTH,
+            height: BUTTON_SIZE,
+            styleClass: 'dragmon-zone dragmon-zone-span',
+        }));
+
         this._placeZones(source);
         this._fadeZonesIn();
     }
 
-    _createZone({label, monitorIndex, action}) {
+    _createZone({label, monitorIndex, action, width = BUTTON_SIZE, height = BUTTON_SIZE, styleClass = 'dragmon-zone'}) {
         const zone = new St.Bin({
-            style_class: 'dragmon-zone',
+            style_class: styleClass,
             reactive: true,
             track_hover: false,
             opacity: 0,
@@ -381,9 +391,11 @@ export default class DragMonitorSwitchExtension extends Extension {
             }),
         });
 
-        zone.set_size(BUTTON_SIZE, BUTTON_SIZE);
+        zone.set_size(width, height);
         zone.monitorIndex = monitorIndex;
         zone.action = action;
+        zone.zoneWidth = width;
+        zone.zoneHeight = height;
         zone._dragmonDestroyed = false;
 
         Main.layoutManager.addTopChrome(zone, {
@@ -398,30 +410,38 @@ export default class DragMonitorSwitchExtension extends Extension {
         if (!this._zones.length)
             return;
 
-        const sizes = this._zones.map(() => ({width: BUTTON_SIZE, height: BUTTON_SIZE}));
+        const squares = this._zones.filter(zone => zone.action !== 'span');
+        const span = this._zones.find(zone => zone.action === 'span');
+        const rowWidth = squares.reduce((sum, zone) => sum + zone.zoneWidth, 0) +
+            ZONE_GAP * Math.max(squares.length - 1, 0);
+        const totalWidth = Math.max(rowWidth, span?.zoneWidth ?? 0);
+        const totalHeight = BUTTON_SIZE + (span ? ZONE_GAP + span.zoneHeight : 0);
 
         const [anchorX, anchorY] = this._anchorPoint ?? this._grabPoint();
-        const totalWidth = sizes.reduce((sum, size) => sum + size.width, 0) +
-            ZONE_GAP * (sizes.length - 1);
-        const maxHeight = BUTTON_SIZE;
-
         let x = Math.round(anchorX - totalWidth / 2);
         let y = Math.round(anchorY + ANCHOR_GAP);
 
         const minX = sourceMonitor.x + ZONE_MARGIN;
         const maxX = sourceMonitor.x + sourceMonitor.width - totalWidth - ZONE_MARGIN;
         const minY = sourceMonitor.y + ZONE_MARGIN;
-        const maxY = sourceMonitor.y + sourceMonitor.height - maxHeight - ZONE_MARGIN;
+        const maxY = sourceMonitor.y + sourceMonitor.height - totalHeight - ZONE_MARGIN;
         x = Math.round(Math.min(Math.max(x, minX), Math.max(minX, maxX)));
         y = Math.round(Math.min(Math.max(y, minY), Math.max(minY, maxY)));
 
-        this._zones.forEach((zone, index) => {
-            const {width, height} = sizes[index];
-            zone.set_size(width, height);
-            zone.set_position(x, y);
-            zone._dropRect = {x, y, width, height};
-            x += width + ZONE_GAP;
-        });
+        let squareX = x;
+        for (const zone of squares) {
+            zone.set_size(zone.zoneWidth, zone.zoneHeight);
+            zone.set_position(squareX, y);
+            zone._dropRect = {x: squareX, y, width: zone.zoneWidth, height: zone.zoneHeight};
+            squareX += zone.zoneWidth + ZONE_GAP;
+        }
+
+        if (span) {
+            const spanY = y + BUTTON_SIZE + ZONE_GAP;
+            span.set_size(span.zoneWidth, span.zoneHeight);
+            span.set_position(x, spanY);
+            span._dropRect = {x, y: spanY, width: span.zoneWidth, height: span.zoneHeight};
+        }
     }
 
     _fadeZonesIn() {
@@ -491,12 +511,12 @@ export default class DragMonitorSwitchExtension extends Extension {
                 tries === 0 ? DROP_DELAY_MS : DROP_RETRY_MS, () => {
                     this._idleIds.delete(timeoutId);
                     try {
-                        const before = window.get_monitor();
                         this._applyDropAction(window, targetMonitor, action, sourceMonitor);
-                        if ((before !== targetMonitor || !this._windowIsMaximized(window)) &&
-                            tries + 1 < DROP_RETRY_LIMIT) {
+                        const done = action === 'span'
+                            ? this._windowSpansBothScreens(window)
+                            : window.get_monitor() === targetMonitor && this._windowIsMaximized(window);
+                        if (!done && tries + 1 < DROP_RETRY_LIMIT)
                             runAttempt(tries + 1);
-                        }
                     } catch (error) {
                         console.error(`[dragmon] drop action failed: ${error}`);
                     }
@@ -518,7 +538,68 @@ export default class DragMonitorSwitchExtension extends Extension {
         if (!window)
             return;
 
+        if (action === 'span') {
+            this._spanWindowAcrossScreens(window);
+            return;
+        }
+
         this._moveWindowToMonitor(window, targetMonitor);
+    }
+
+    _bothScreensRect() {
+        const monitors = Main.layoutManager.monitors ?? [];
+        let x1 = Infinity;
+        let y1 = Infinity;
+        let x2 = -Infinity;
+        let y2 = -Infinity;
+
+        for (const monitor of monitors) {
+            let area = monitor;
+            try {
+                area = Main.layoutManager.getWorkAreaForMonitor(monitor.index) ?? monitor;
+            } catch (error) {
+                console.error(`[dragmon] work area lookup failed: ${error}`);
+            }
+            x1 = Math.min(x1, area.x);
+            y1 = Math.min(y1, area.y);
+            x2 = Math.max(x2, area.x + area.width);
+            y2 = Math.max(y2, area.y + area.height);
+        }
+
+        if (![x1, y1, x2, y2].every(Number.isFinite) || x2 <= x1 || y2 <= y1)
+            return null;
+
+        return {
+            x: Math.round(x1),
+            y: Math.round(y1),
+            width: Math.round(x2 - x1),
+            height: Math.round(y2 - y1),
+        };
+    }
+
+    _windowSpansBothScreens(window) {
+        const span = this._bothScreensRect();
+        if (!window || !span)
+            return false;
+
+        try {
+            const rect = window.get_frame_rect();
+            return rect.width >= span.width - 16 && rect.height >= span.height - 16;
+        } catch (error) {
+            console.error(`[dragmon] span check failed: ${error}`);
+            return false;
+        }
+    }
+
+    _spanWindowAcrossScreens(window) {
+        const span = this._bothScreensRect();
+        if (!window || !span)
+            return;
+
+        if (this._windowIsMaximized(window))
+            window.unmaximize();
+
+        window.move_resize_frame(true, span.x, span.y, span.width, span.height);
     }
 
     _windowIsMaximized(window) {
